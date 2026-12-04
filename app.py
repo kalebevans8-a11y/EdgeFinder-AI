@@ -2,7 +2,8 @@
 import streamlit as st
 import requests
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 st.set_page_config(
     page_title="EdgeFinder AI",
@@ -11,13 +12,13 @@ st.set_page_config(
 )
 
 st.title("🎯 EdgeFinder AI")
-st.caption("Sportsbook odds comparison and value scanner")
+st.caption("Sportsbook comparison and value scanner")
 
 sport_ids = {
     "NFL": 2,
     "NBA": 4,
     "MLB": 3,
-    "NHL": 5
+    "NHL": 6
 }
 
 st.sidebar.header("Scanner Settings")
@@ -27,30 +28,53 @@ sport = st.sidebar.selectbox(
     list(sport_ids.keys())
 )
 
-minimum_edge = st.sidebar.slider(
-    "Minimum estimated edge (%)",
-    0.0, 15.0, 2.0
+days_ahead = st.sidebar.selectbox(
+    "Search date",
+    ["Today", "Tomorrow", "Two days ahead"]
 )
 
-st.metric("Mode", "Paper Trading")
-st.metric("Minimum estimated edge", f"{minimum_edge}%")
+minimum_edge = st.sidebar.slider(
+    "Minimum estimated edge (%)",
+    0.0, 15.0, 2.0, 0.5
+)
+
+a, b, c = st.columns(3)
+
+a.metric("Mode", "Paper Trading")
+b.metric("Minimum Edge", f"{minimum_edge}%")
+c.metric("Monthly Cost", "$0")
 
 st.divider()
-st.subheader("🏀 Live Odds Feed")
+st.subheader("🏀 Sportsbook Odds Feed")
 
-if st.button("Fetch Upcoming Games"):
+if st.button("Fetch Upcoming Games", type="primary"):
+
     try:
         api_key = st.secrets["RUNDOWN_API_KEY"]
 
-        from zoneinfo import ZoneInfo
+        now = datetime.now(
+            ZoneInfo("America/Los_Angeles")
+        )
 
-now = datetime.now(ZoneInfo("America/Los_Angeles"))
-today = now.date().isoformat()
-offset = -int(now.utcoffset().total_seconds() // 60)
+        day_offsets = {
+            "Today": 0,
+            "Tomorrow": 1,
+            "Two days ahead": 2
+        }
+
+        target_date = now + timedelta(
+            days=day_offsets[days_ahead]
+        )
+
+        date_string = target_date.date().isoformat()
+
+        offset = -int(
+            target_date.utcoffset().total_seconds() // 60
+        )
 
         url = (
             f"https://therundown.io/api/v2/sports/"
-            f"{sport_ids[sport]}/events/{today}"
+            f"{sport_ids[sport]}/events/{date_string}"
         )
 
         headers = {
@@ -59,102 +83,224 @@ offset = -int(now.utcoffset().total_seconds() // 60)
 
         params = {
             "offset": offset,
-            "market_ids": "1,2,3",
+            "market_ids": "1,2,3"
         }
 
-        with st.spinner("Fetching games and sportsbook odds..."):
+        with st.spinner("Searching sportsbook data..."):
             response = requests.get(
                 url,
                 headers=headers,
                 params=params,
-                timeout=25
+                timeout=30
             )
 
         if response.status_code != 200:
-            st.error(f"API Error: {response.status_code}")
-            st.code(response.text[:1500])
+            st.error(
+                f"API error: {response.status_code}"
+            )
 
         else:
             data = response.json()
             events = data.get("events", [])
 
-            st.success(
-                f"Connection successful! Found {len(events)} events."
-            )
+            st.success("API connection successful!")
+
+            st.write(f"Search date: {date_string}")
+            st.write(f"Events found: {len(events)}")
 
             odds_rows = []
+            upcoming_count = 0
+            completed_count = 0
 
             for event in events:
-                teams = event.get("teams", [])
 
-                if len(teams) >= 2:
-                    matchup = (
-                        f"{teams[0].get('name', 'Away')} "
-                        f"@ {teams[1].get('name', 'Home')}"
-                    )
-                else:
-                    matchup = event.get("event_id", "Unknown event")
+                score = event.get("score") or {}
+                status = score.get(
+                    "event_status", "Unknown"
+                )
+
+                if status == "STATUS_FINAL":
+                    completed_count += 1
+                    continue
+
+                upcoming_count += 1
+
+                teams = event.get("teams") or []
+
+                away = next(
+                    (t for t in teams if t.get("is_away")),
+                    {}
+                )
+
+                home = next(
+                    (t for t in teams if t.get("is_home")),
+                    {}
+                )
+
+                away_name = (
+                    away.get("name", "Away") + " " +
+                    away.get("mascot", "")
+                ).strip()
+
+                home_name = (
+                    home.get("name", "Home") + " " +
+                    home.get("mascot", "")
+                ).strip()
+
+                matchup = f"{away_name} @ {home_name}"
 
                 st.markdown(f"### {matchup}")
+                st.caption(f"Game status: {status}")
 
-                markets = event.get("markets", [])
+                event_date = event.get("event_date")
+
+                if event_date:
+                    try:
+                        game_time = datetime.fromisoformat(
+                            event_date.replace("Z", "+00:00")
+                        ).astimezone(
+                            ZoneInfo("America/Los_Angeles")
+                        )
+
+                        st.write(
+                            game_time.strftime(
+                                "%B %d, %I:%M %p Pacific"
+                            )
+                        )
+                    except ValueError:
+                        st.write(event_date)
+
+                markets = event.get("markets") or []
 
                 if not markets:
-                    st.info("No open odds available for this game.")
+                    st.info(
+                        "No market data returned for this game."
+                    )
                     continue
 
                 for market in markets:
-                    market_name = market.get("name", "Unknown")
 
-                    for participant in market.get("participants", []):
-                        participant_id = participant.get("id", "Unknown")
+                    if not isinstance(market, dict):
+                        continue
 
-                        for line in participant.get("lines", []):
-                            line_value = line.get("value", "Main line")
-                            prices = line.get("prices", {})
+                    market_name = market.get(
+                        "name",
+                        market.get("market_id", "Unknown")
+                    )
 
-                            for book_id, price_data in prices.items():
-                                odds_rows.append({
-                                    "Game": matchup,
-                                    "Market": market_name,
-                                    "Participant ID": participant_id,
-                                    "Line": line_value,
-                                    "Sportsbook ID": book_id,
-                                    "American Odds": price_data.get("price")
-                                })
+                    for participant in (
+                        market.get("participants") or []
+                    ):
+
+                        participant_name = participant.get(
+                            "name",
+                            participant.get(
+                                "id", "Unknown"
+                            )
+                        )
+
+                        for line in (
+                            participant.get("lines") or []
+                        ):
+
+                            line_value = line.get(
+                                "value", "Main"
+                            )
+
+                            prices = line.get("prices") or {}
+
+                            if isinstance(prices, dict):
+                                for book_id, price_data in prices.items():
+
+                                    if isinstance(price_data, dict):
+                                        price = price_data.get("price")
+                                    else:
+                                        price = price_data
+
+                                    odds_rows.append({
+                                        "Game": matchup,
+                                        "Market": market_name,
+                                        "Participant": participant_name,
+                                        "Line": line_value,
+                                        "Sportsbook ID": book_id,
+                                        "Odds": price
+                                    })
+
+                st.divider()
+
+            st.write(
+                f"Non-final events: {upcoming_count}"
+            )
+
+            st.write(
+                f"Completed games skipped: {completed_count}"
+            )
 
             if odds_rows:
+
                 st.subheader("📊 Sportsbook Odds")
+
                 df = pd.DataFrame(odds_rows)
-                st.dataframe(df, use_container_width=True)
-            else:
-                st.warning(
-                    "Games were returned, but no open sportsbook "
-                    "prices were found. Try again later or check "
-                    "the API plan's coverage."
+
+                st.dataframe(
+                    df,
+                    use_container_width=True,
+                    hide_index=True
                 )
 
+                st.metric(
+                    "Sportsbook Prices Found",
+                    len(df)
+                )
+
+            else:
+                st.warning(
+                    "No sportsbook prices extracted. "
+                    "Try selecting Tomorrow."
+                )
+
+            with st.expander("API Diagnostics"):
+                st.write("Requested date:", date_string)
+                st.write("Timezone offset:", offset)
+                st.write("HTTP status:", response.status_code)
+
+                if events:
+                    st.write(
+                        "Available event fields:",
+                        list(events[0].keys())
+                    )
+
             with st.expander("View raw API response"):
-                st.json(data)
+                st.json({
+                    "events": events
+                })
 
     except KeyError:
-        st.error("API key missing. Check Streamlit Secrets.")
+        st.error(
+            "API key missing. Check Streamlit Secrets."
+        )
 
-    except requests.RequestException as error:
-        st.error(f"Connection problem: {error}")
+    except requests.RequestException:
+        st.error("Unable to connect to the odds provider.")
 
     except Exception as error:
-        st.error(f"Something went wrong: {error}")
+        st.error(
+            f"Something went wrong: {error}"
+        )
 
 st.divider()
 
 st.subheader("🔥 Best Value Bets")
-st.info("Value calculations will be added after we verify the odds feed.")
+st.info("Value calculations coming after odds verification.")
+
+st.subheader("🤖 Prediction Engine")
+st.info("Prediction model not yet connected.")
 
 st.subheader("📈 Betting Performance")
-st.info("Paper betting tracker coming next.")
+st.info("Paper betting tracker coming soon.")
 
 st.caption(
-    "Experimental tool. No bets are placed. "
-    "Odds and estimated value do not guarantee profit."
+    "Experimental research tool. "
+    "No bets are placed automatically. "
+    "Estimated value does not guarantee profit."
 )
