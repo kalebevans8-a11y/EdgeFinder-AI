@@ -1,748 +1,208 @@
-
 import streamlit as st
 import requests
 import pandas as pd
-import math
-from datetime import datetime, timedelta
+import math, time, json, uuid
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-st.set_page_config(
-    page_title="EdgeFinder AI",
-    page_icon="🎯",
-    layout="wide"
-)
-
-TZ = ZoneInfo("America/Los_Angeles")
-
-SPORTS = {
-    "NFL": 2,
-    "NBA": 4,
-    "MLB": 3,
-    "NHL": 6,
-    "College Football": 1,
-    "College Basketball": 5,
-    "WNBA": 8
-}
-
-BOOKS = {
-    "19": "DraftKings",
-    "22": "BetMGM",
-    "23": "FanDuel"
-}
-
-MARKETS = {
-    1: "Moneyline",
-    2: "Spread",
-    3: "Total"
-}
-
-st.markdown("""
-<style>
-.block-container {
-    max-width: 1100px;
-    padding-top: 2rem;
-}
-.play-card {
-    border: 1px solid #343943;
-    border-radius: 16px;
-    padding: 22px;
-    margin-bottom: 16px;
-}
-.ev-positive {
-    color: #22c55e;
-    font-size: 25px;
-    font-weight: bold;
-}
-</style>
-""", unsafe_allow_html=True)
-
-st.title("🎯 EdgeFinder AI")
-st.caption("Daily market EV scanner | Paper trading")
-
-def decimal_odds(price):
-    if price > 0:
-        return 1 + price / 100
-    return 1 + 100 / abs(price)
-
-def implied_probability(price):
-    return 1 / decimal_odds(price)
-
-def format_odds(price):
-    return f"{price:+.0f}"
-
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_events(sport_id, date_string, offset):
-
-    url = (
-        f"https://therundown.io/api/v2/sports/"
-        f"{sport_id}/events/{date_string}"
-    )
-
-    response = requests.get(
-        url,
-        headers={
-            "X-TheRundown-Key":
-            st.secrets["RUNDOWN_API_KEY"]
-        },
-        params={
-            "offset": offset,
-            "market_ids": "1,2,3",
-            "affiliate_ids": "19,22,23",
-            "main_line": "true",
-            "hide_closed": "true"
-        },
-        timeout=25
-    )
-
-    response.raise_for_status()
-
-    return response.json().get("events", [])
-
-st.sidebar.header("Scanner Settings")
-
-selected_sports = st.sidebar.multiselect(
-    "Sports",
-    list(SPORTS.keys()),
-    default=["NFL", "NBA"]
-)
-
-search_date = st.sidebar.date_input(
-    "Game date",
-    datetime.now(TZ).date(),
-    min_value=datetime.now(TZ).date(),
-    max_value=datetime.now(TZ).date()
-    + timedelta(days=7)
-)
-
-stake = st.sidebar.number_input(
-    "Hypothetical stake ($)",
-    min_value=1.0,
-    max_value=10000.0,
-    value=100.0,
-    step=25.0
-)
-
-minimum_ev = st.sidebar.slider(
-    "Minimum estimated EV (%)",
-    0.0, 15.0, 1.0, 0.5
-)
-
-selected_markets = st.sidebar.multiselect(
-    "Markets",
-    list(MARKETS.values()),
-    default=list(MARKETS.values())
-)
-
-if "rows" not in st.session_state:
-    st.session_state.rows = []
-
-if "scanned" not in st.session_state:
-    st.session_state.scanned = False
-
-if "errors" not in st.session_state:
-    st.session_state.errors = []
-
-if st.button(
-    "🔍 Scan Today's Markets",
-    type="primary",
-    use_container_width=True
-):
-
-    rows = []
-    errors = []
-
-    target = datetime.combine(
-        search_date,
-        datetime.min.time(),
-        tzinfo=TZ
-    )
-
-    offset = -int(
-        target.utcoffset().total_seconds() / 60
-    )
-
-    progress = st.progress(0)
-
-    for index, sport in enumerate(selected_sports):
-
-        try:
-            events = fetch_events(
-                SPORTS[sport],
-                search_date.isoformat(),
-                offset
-            )
-
-            for event in events:
-
-                status = (
-                    event.get("score") or {}
-                ).get("event_status")
-
-                if status != "STATUS_SCHEDULED":
-                    continue
-
-                event_id = event.get("event_id")
-
-                if not event_id:
-                    continue
-
-                try:
-                    game_time = datetime.fromisoformat(
-                        event["event_date"].replace(
-                            "Z", "+00:00"
-                        )
-                    ).astimezone(TZ)
-                except (ValueError, KeyError, TypeError):
-                    continue
-
-                if game_time <= datetime.now(TZ):
-                    continue
-
-                teams = event.get("teams") or []
-
-                away = next(
-                    (t for t in teams if t.get("is_away")),
-                    {}
-                )
-
-                home = next(
-                    (t for t in teams if t.get("is_home")),
-                    {}
-                )
-
-                away_name = (
-                    away.get("name", "Away") + " " +
-                    away.get("mascot", "")
-                ).strip()
-
-                home_name = (
-                    home.get("name", "Home") + " " +
-                    home.get("mascot", "")
-                ).strip()
-
-                matchup = f"{away_name} @ {home_name}"
-
-                for market in event.get("markets") or []:
-
-                    try:
-                        market_id = int(
-                            market.get("market_id")
-                        )
-                    except (ValueError, TypeError):
-                        continue
-
-                    if market_id not in MARKETS:
-                        continue
-
-                    if str(market.get("period_id", 0)) != "0":
-                        continue
-
-                    market_name = MARKETS[market_id]
-
-                    for participant in (
-                        market.get("participants") or []
-                    ):
-
-                        name = participant.get("name")
-
-                        if not name:
-                            continue
-
-                        for line in (
-                            participant.get("lines") or []
-                        ):
-
-                            if market_id == 1:
-                                value = 0.0
-                            else:
-                                try:
-                                    value = float(
-                                        line.get("value")
-                                    )
-                                except (ValueError, TypeError):
-                                    continue
-
-                                if not math.isfinite(value):
-                                    continue
-
-                            prices = line.get("prices") or {}
-
-                            if not isinstance(prices, dict):
-                                continue
-
-                            for book_id, item in prices.items():
-
-                                book = BOOKS.get(str(book_id))
-
-                                if not book:
-                                    continue
-
-                                if isinstance(item, dict):
-
-                                    if item.get("closed_at"):
-                                        continue
-
-                                    if item.get("is_main_line") is False:
-                                        continue
-
-                                    price = item.get("price")
-
-                                else:
-                                    price = item
-
-                                try:
-                                    price = float(price)
-                                except (ValueError, TypeError):
-                                    continue
-
-                                if not math.isfinite(price):
-                                    continue
-
-                                if abs(price) < 100:
-                                    continue
-
-                                rows.append({
-                                    "Event ID": event_id,
-                                    "Sport": sport,
-                                    "Game": matchup,
-                                    "Time": game_time.strftime(
-                                        "%b %d, %I:%M %p"
-                                    ),
-                                    "Start": game_time.isoformat(),
-                                    "Market": market_name,
-                                    "Selection": name,
-                                    "Line": value,
-                                    "Sportsbook": book,
-                                    "Odds": price,
-                                    "Decimal": decimal_odds(price),
-                                    "Implied": implied_probability(price)
-                                })
-
-        except requests.HTTPError as error:
-
-            errors.append(
-                f"{sport}: HTTP {error.response.status_code}"
-            )
-
-        except Exception as error:
-
-            errors.append(
-                f"{sport}: {type(error).__name__}"
-            )
-
-        progress.progress(
-            (index + 1) / max(1, len(selected_sports))
-        )
-
-    progress.empty()
-
-    st.session_state.rows = rows
-    st.session_state.errors = errors
-    st.session_state.scanned = True
-    st.session_state.scan_date = search_date.isoformat()
-    st.session_state.scanned_at = datetime.now(TZ)
-
-def calculate_ev(df):
-
-    results = []
-
-    for _, row in df.iterrows():
-
-        same_market = df[
-            (df["Event ID"] == row["Event ID"])
-            & (df["Market"] == row["Market"])
-        ]
-
-        # Exclude whole-number spreads and totals
-        # because pushes require a separate model.
-        if row["Market"] != "Moneyline":
-            if abs(row["Line"] % 1 - 0.5) > 0.000001:
-                continue
-
-        # Exclude soccer and other three-way markets.
-        if row["Market"] == "Moneyline":
-            if same_market["Selection"].nunique() != 2:
-                continue
-
-        same_selection = same_market[
-            (same_market["Selection"] == row["Selection"])
-            & (same_market["Line"] == row["Line"])
-        ]
-
-        fair_probabilities = []
-
+st.set_page_config(page_title='EdgeFinder V5', page_icon='🎯', layout='wide')
+TZ=ZoneInfo('America/Los_Angeles')
+SPORTS={'NBA':4,'NFL':2,'College Football':1,'College Basketball':5,'NHL':6,'MLB':3,'WNBA':8}
+BOOKS={'19':'DraftKings','22':'BetMGM','23':'FanDuel'}
+MARKETS={1:'Moneyline',2:'Spread',3:'Total'}
+START=1000.0
+st.title('EdgeFinder AI V5')
+st.caption('Research simulator • No real money • Experimental market probabilities')
+
+class Limited(Exception): pass
+@st.cache_data(ttl=600,show_spinner=False)
+def fetch(sport,date,offset):
+    time.sleep(3)
+    r=requests.get(f'https://therundown.io/api/v2/sports/{sport}/events/{date}',headers={'X-TheRundown-Key':st.secrets['RUNDOWN_API_KEY']},params={'offset':offset,'market_ids':'1,2,3','affiliate_ids':'19,22,23','main_line':'true','hide_closed':'true'},timeout=25)
+    if r.status_code==429: raise Limited('Rate limited; wait before scanning again. Retry-After: '+r.headers.get('Retry-After','not supplied'))
+    r.raise_for_status()
+    return r.json().get('events',[])
+
+def offset(date):
+    return -int(datetime.combine(date,datetime.min.time(),tzinfo=TZ).utcoffset().total_seconds()/60)
+def dec(p): return 1+p/100 if p>0 else 1+100/abs(p)
+def team(t): return (t.get('name','')+' '+t.get('mascot','')).strip()
+def extract(events,sport,cutoff):
+    rows=[]
+    for e in events:
+        try: start=datetime.fromisoformat(e['event_date'].replace('Z','+00:00')).astimezone(TZ)
+        except (ValueError,KeyError,TypeError): continue
+        if not datetime.now(TZ)<start<=cutoff or (e.get('score') or {}).get('event_status')!='STATUS_SCHEDULED': continue
+        teams=e.get('teams') or []
+        away=next((team(t) for t in teams if t.get('is_away')),None)
+        home=next((team(t) for t in teams if t.get('is_home')),None)
+        if not away or not home or not e.get('event_id'): continue
+        for m in e.get('markets') or []:
+            try: mid=int(m.get('market_id'))
+            except (TypeError,ValueError): continue
+            if mid not in MARKETS or str(m.get('period_id',0))!='0': continue
+            for p in m.get('participants') or []:
+                name=p.get('name')
+                if name not in ([away,home] if mid!=3 else ['Over','Under']): continue
+                for line in p.get('lines') or []:
+                    try: value=0.0 if mid==1 else float(line.get('value'))
+                    except (TypeError,ValueError): continue
+                    if not math.isfinite(value): continue
+                    prices=line.get('prices') or {}
+                    if not isinstance(prices,dict): continue
+                    for bid,item in prices.items():
+                        if str(bid) not in BOOKS: continue
+                        if isinstance(item,dict):
+                            if item.get('closed_at') or item.get('is_main_line') is False: continue
+                            price=item.get('price')
+                        else: price=item
+                        try: price=float(price)
+                        except (ValueError,TypeError): continue
+                        if not math.isfinite(price) or abs(price)<100: continue
+                        rows.append(dict(event=e['event_id'],sport=sport,date=start.date().isoformat(),start=start.isoformat(),away=away,home=home,market=MARKETS[mid],selection=name,line=value,book=BOOKS[str(bid)],odds=price))
+    return rows
+
+def estimates(rows):
+    if not rows:return []
+    df=pd.DataFrame(rows)
+    keys=['event','market','selection','line','book']
+    df=df.drop_duplicates(keys+['odds']).drop_duplicates(keys,keep=False)
+    out=[]
+    for r in df.to_dict('records'):
+        if r['market']!='Moneyline' and abs(r['line']%1-.5)>1e-8: continue
+        if r['market']=='Moneyline' and r['sport']=='NHL': continue
+        other= ('Under' if r['selection']=='Over' else 'Over') if r['market']=='Total' else (r['home'] if r['selection']==r['away'] else r['away'])
+        opposite=-r['line'] if r['market']=='Spread' else r['line']
+        market=df[(df.event==r['event']) & (df.market==r['market'])]
+        probs=[]
         for book in BOOKS.values():
-
-            # Do not use the offered sportsbook
-            # to estimate its own fair probability.
-            if book == row["Sportsbook"]:
-                continue
-
-            own_side = same_selection[
-                same_selection["Sportsbook"] == book
-            ]
-
-            opposite = same_market[
-                (same_market["Sportsbook"] == book)
-                & (
-                    same_market["Selection"]
-                    != row["Selection"]
-                )
-            ]
-
-            if row["Market"] == "Spread":
-
-                opposite = opposite[
-                    opposite["Line"] == -row["Line"]
-                ]
-
-            elif row["Market"] == "Total":
-
-                opposite = opposite[
-                    opposite["Line"] == row["Line"]
-                ]
-
-                if row["Selection"].lower() == "over":
-                    opposite = opposite[
-                        opposite["Selection"].str.lower()
-                        == "under"
-                    ]
-
-                elif row["Selection"].lower() == "under":
-                    opposite = opposite[
-                        opposite["Selection"].str.lower()
-                        == "over"
-                    ]
-
-                else:
-                    continue
-
-            if len(own_side) != 1 or len(opposite) != 1:
-                continue
-
-            p1 = own_side.iloc[0]["Implied"]
-            p2 = opposite.iloc[0]["Implied"]
-
-            # Remove sportsbook margin.
-            fair_probability = p1 / (p1 + p2)
-
-            fair_probabilities.append(
-                fair_probability
-            )
-
-        # Require both other sportsbooks.
-        if len(fair_probabilities) < 2:
-            continue
-
-        fair_probability = (
-            sum(fair_probabilities)
-            / len(fair_probabilities)
-        )
-
-        ev = (
-            fair_probability * row["Decimal"] - 1
-        ) * 100
-
-        result = row.to_dict()
-
-        result["Fair Probability"] = fair_probability
-        result["EV"] = ev
-        result["Reference Books"] = len(
-            fair_probabilities
-        )
-
-        results.append(result)
-
-    return pd.DataFrame(results)
-
-if st.session_state.errors:
-
-    with st.expander("Scan warnings"):
-        for error in st.session_state.errors:
-            st.write(error)
-
-if st.session_state.rows:
-
-    df = pd.DataFrame(st.session_state.rows)
-
-    keys = [
-        "Event ID",
-        "Market",
-        "Selection",
-        "Line",
-        "Sportsbook"
-    ]
-
-    # Remove identical duplicates.
-    df = df.drop_duplicates(
-        subset=keys + ["Odds"]
-    )
-
-    # Exclude conflicting prices for the same selection.
-    df = df.drop_duplicates(
-        subset=keys,
-        keep=False
-    )
-
-    df = df[
-        df["Sport"].isin(selected_sports)
-        & df["Market"].isin(selected_markets)
-    ].copy()
-
-    df = df[
-        pd.to_datetime(df["Start"], utc=True)
-        > pd.Timestamp.now(tz="UTC")
-    ]
-
-    if (
-        st.session_state.scan_date
-        != search_date.isoformat()
-    ):
-        st.warning(
-            "Date changed. Run a new scan."
-        )
-        st.stop()
-
-    ev_df = calculate_ev(df)
-
-    if not ev_df.empty:
-
-        ev_df = ev_df.sort_values(
-            "EV",
-            ascending=False
-        )
-
-        ev_df = ev_df.drop_duplicates(
-            subset=[
-                "Event ID",
-                "Market",
-                "Selection",
-                "Line"
-            ]
-        )
-
-        positive = ev_df[
-            ev_df["EV"] > 0
-        ]
-
-        top_five = positive[
-            positive["EV"] >= minimum_ev
-        ].head(5)
-
-    else:
-
-        positive = pd.DataFrame()
-        top_five = pd.DataFrame()
-
-    a, b, c = st.columns(3)
-
-    a.metric(
-        "Games Scanned",
-        df["Event ID"].nunique()
-    )
-
-    b.metric(
-        "Estimated +EV",
-        len(positive)
-    )
-
-    c.metric(
-        "Sportsbooks",
-        df["Sportsbook"].nunique()
-    )
-
-    st.caption(
-        "Last scan: " +
-        st.session_state.scanned_at.strftime(
-            "%b %d, %I:%M %p Pacific"
-        )
-    )
-
-    st.divider()
-
-    st.subheader("🔥 Top 5 Estimated EV Selections")
-
-    st.caption(
-        "Experimental market-consensus estimates. "
-        "Not validated predictions."
-    )
-
-    if top_five.empty:
-
-        st.info(
-            "No selections meet your EV threshold "
-            "with enough matching sportsbook data."
-        )
-
-    else:
-
-        for rank, (_, play) in enumerate(
-            top_five.iterrows(), 1
-        ):
-
-            if play["Market"] == "Moneyline":
-
-                selection = (
-                    f"{play['Selection']} ML"
-                )
-
-            elif play["Market"] == "Spread":
-
-                selection = (
-                    f"{play['Selection']} "
-                    f"{play['Line']:+g}"
-                )
-
-            else:
-
-                selection = (
-                    f"{play['Selection']} "
-                    f"{play['Line']:g}"
-                )
-
-            total_return = (
-                stake * play["Decimal"]
-            )
-
-            profit = total_return - stake
-
-            expected_profit = (
-                stake * play["EV"] / 100
-            )
-
-            with st.container(border=True):
-
-                left, right = st.columns([3, 1])
-
-                left.caption(
-                    f"#{rank} | {play['Sport']} | "
-                    f"{play['Time']} Pacific"
-                )
-
-                left.subheader(selection)
-
-                left.write(play["Game"])
-
-                left.caption(
-                    f"{play['Sportsbook']} | "
-                    f"{play['Market']}"
-                )
-
-                right.markdown(
-                    f"<div class='ev-positive'>"
-                    f"+{play['EV']:.2f}% EV"
-                    f"</div>",
-                    unsafe_allow_html=True
-                )
-
-                right.caption("Estimated")
-
-                a, b, c, d = st.columns(4)
-
-                a.metric(
-                    "Odds",
-                    format_odds(play["Odds"])
-                )
-
-                b.metric(
-                    f"${stake:,.0f} Returns",
-                    f"${total_return:,.2f}"
-                )
-
-                c.metric(
-                    "Profit if Won",
-                    f"${profit:,.2f}"
-                )
-
-                d.metric(
-                    "Fair Probability",
-                    f"{play['Fair Probability']:.1%}"
-                )
-
-                st.caption(
-                    f"Estimated EV on ${stake:,.2f}: "
-                    f"${expected_profit:,.2f} | "
-                    f"Reference sportsbooks: "
-                    f"{play['Reference Books']}"
-                )
-
-    with st.expander("📊 All Market Comparisons"):
-
-        if not ev_df.empty:
-
-            display = ev_df[[
-                "Sport",
-                "Game",
-                "Market",
-                "Selection",
-                "Line",
-                "Sportsbook",
-                "Odds",
-                "Fair Probability",
-                "EV"
-            ]].copy()
-
-            display["Odds"] = display["Odds"].apply(
-                format_odds
-            )
-
-            display["Fair Probability"] = (
-                display["Fair Probability"] * 100
-            ).round(2)
-
-            display["EV"] = display["EV"].round(2)
-
-            st.dataframe(
-                display,
-                hide_index=True,
-                use_container_width=True
-            )
-
-        else:
-            st.info("Insufficient matching odds.")
-
-    with st.expander("🔍 Raw Sportsbook Odds"):
-
-        st.dataframe(
-            df[[
-                "Sport",
-                "Game",
-                "Market",
-                "Selection",
-                "Line",
-                "Sportsbook",
-                "Odds"
-            ]],
-            hide_index=True,
-            use_container_width=True
-        )
-
-        st.download_button(
-            "Export Scan",
-            df.to_csv(index=False),
-            "edgefinder_scan.csv",
-            "text/csv"
-        )
-
-elif st.session_state.scanned:
-
-    st.warning(
-        "No valid upcoming odds found. "
-        "Try another sport or date."
-    )
-
-else:
-
-    st.info(
-        "Select your sports and click Scan Today's Markets."
-    )
-
-st.divider()
-
-st.caption(
-    "Paper trading only. Five-minute delayed odds. "
-    "Returns include the original stake. "
-    "A losing selection loses the hypothetical stake. "
-    "Estimated EV is not guaranteed profit. "
-    "Free API limits apply."
-)
+            if book==r['book']:continue
+            a=market[(market.book==book)&(market.selection==r['selection'])&(market.line==r['line'])]
+            b=market[(market.book==book)&(market.selection==other)&(market.line==opposite)]
+            if len(a)==len(b)==1:
+                x,y=1/dec(a.iloc[0].odds),1/dec(b.iloc[0].odds)
+                probs.append(x/(x+y))
+        if len(probs)!=2:continue
+        r['probability']=sum(probs)/len(probs)
+        r['ev']=100*(r['probability']*dec(r['odds'])-1)
+        out.append(r)
+    return sorted(out,key=lambda r:r['ev'],reverse=True)
+
+def pnl(b):
+    return b['stake']*(dec(b['odds'])-1) if b['status']=='Win' else -b['stake'] if b['status']=='Loss' else 0
+
+def settle(b,e):
+    s=e.get('score') or {}
+    if s.get('event_status')!='STATUS_FINAL':return None
+    try: a,h=float(s['score_away']),float(s['score_home'])
+    except (KeyError,TypeError,ValueError):return None
+    if not all(math.isfinite(x) and x>=0 for x in (a,h)):return None
+    if b['market']=='Total': margin=(a+h-b['line'])*(1 if b['selection']=='Over' else -1)
+    elif b['selection'] in (b['away'],b['home']):
+        margin=(a-h if b['selection']==b['away'] else h-a)+(b['line'] if b['market']=='Spread' else 0)
+        if b['market']=='Moneyline' and margin==0:return None
+    else:return None
+    return 'Win' if margin>0 else 'Loss' if margin<0 else 'Push'
+
+def mark(b,status):
+    b['status']=status
+    b['settled_at']=datetime.now(timezone.utc).isoformat() if status!='Pending' else None
+
+if 'journal' not in st.session_state:st.session_state.journal=[]
+if 'quotes' not in st.session_state:st.session_state.quotes=[]
+journal=st.session_state.journal
+cash=START+sum(pnl(b) for b in journal)-sum(b['stake'] for b in journal if b['status']=='Pending')
+a,b,c=st.columns(3)
+a.metric('Available virtual funds',f'${cash:,.2f}')
+b.metric('Pending virtual stakes',f"${sum(b['stake'] for b in journal if b['status']=='Pending'):,.2f}")
+c.metric('Settled P/L',f'${sum(pnl(b) for b in journal):,.2f}')
+scan,history,backup=st.tabs(['Market research','Simulation history','Save / restore'])
+with scan:
+    sports=st.multiselect('Sports',list(SPORTS),default=['NBA','NFL'])
+    window=st.selectbox('Window',['Today','Next 72 hours'])
+    if st.button('Scan markets'):
+        now=datetime.now(TZ); cutoff=now+timedelta(hours=72) if window=='Next 72 hours' else datetime.combine(now.date()+timedelta(days=1),datetime.min.time(),tzinfo=TZ)
+        rows=[]; stop=False
+        with st.spinner('Scanning slowly to protect free allowance…'):
+            for i in range(4 if window=='Next 72 hours' else 1):
+                date=now.date()+timedelta(days=i)
+                for sport in sports:
+                    try: rows.extend(extract(fetch(SPORTS[sport],date.isoformat(),offset(date)),sport,cutoff))
+                    except Limited as ex: st.warning(str(ex));stop=True;break
+                    except requests.RequestException as ex: st.warning(f'{sport}: request failed ({type(ex).__name__})')
+                if stop:break
+        st.session_state.quotes=estimates(rows)
+        st.session_state.scan_time=now.isoformat()
+    quotes=[r for r in st.session_state.quotes if datetime.fromisoformat(r['start'])>datetime.now(TZ)]
+    if quotes:
+        st.caption('Scan timestamp: '+st.session_state.scan_time+' • Delayed data; not live quotes.')
+        st.subheader('Market probability comparisons')
+        table=pd.DataFrame(quotes)
+        table['Probability (%)']=(table.probability*100).round(2)
+        table['Estimated EV (%)']=table.ev.round(2)
+        st.dataframe(table[['sport','away','home','market','selection','line','book','odds','Probability (%)','Estimated EV (%)']],hide_index=True)
+        st.subheader('Record a hypothetical observation')
+        idx=st.selectbox('Selection',range(len(quotes)),format_func=lambda i:f"{quotes[i]['selection']} | {quotes[i]['market']} {quotes[i]['line']:g} | {quotes[i]['book']} | {quotes[i]['odds']:+g}")
+        q=quotes[idx]
+        stake=st.number_input('Virtual stake',min_value=1.0,max_value=max(1.0,float(cash)),value=min(100.0,max(1.0,float(cash))))
+        st.write(f"Hypothetical return if won: ${stake*dec(q['odds']):,.2f}; loss if unsuccessful: ${stake:,.2f}")
+        duplicate=any(all(b[k]==q[k] for k in ['event','market','selection','line','book']) for b in journal)
+        if st.button('Record simulation',disabled=duplicate or stake>cash):
+            journal.append(dict(q,id=uuid.uuid4().hex,stake=float(stake),status='Pending',recorded_at=datetime.now(timezone.utc).isoformat(),settled_at=None));st.rerun()
+    else:st.info('No comparable upcoming quotes yet. Run a scan.')
+with history:
+    if st.button('Check final scores'):
+        groups={}
+        for entry in journal:
+            if entry['status']=='Pending' and datetime.fromisoformat(entry['start'])<=datetime.now(TZ):groups.setdefault((entry['sport'],entry['date']),[]).append(entry)
+        changed=0
+        for (sport,date),entries in groups.items():
+            try: events=fetch(SPORTS[sport],date,offset(datetime.fromisoformat(date).date()))
+            except Limited as ex:st.warning(str(ex));break
+            except requests.RequestException:st.warning(f'{sport} {date}: results unavailable');continue
+            lookup={e.get('event_id'):e for e in events}
+            for entry in entries:
+                result=settle(entry,lookup.get(entry['event'],{}))
+                if result:mark(entry,result);changed+=1
+        st.session_state.notice=f'{changed} records settled. Others remain pending.';st.rerun()
+    if 'notice' in st.session_state:st.info(st.session_state.pop('notice'))
+    settled=[b for b in journal if b['status'] in ('Win','Loss','Push')]
+    binary=[b for b in settled if b['status'] in ('Win','Loss')]
+    if binary:
+        actual=sum(b['status']=='Win' for b in binary)/len(binary)
+        predicted=sum(b['probability'] for b in binary)/len(binary)
+        brier=sum((b['probability']-int(b['status']=='Win'))**2 for b in binary)/len(binary)
+        a,b,c=st.columns(3);a.metric('Observed win rate',f'{actual:.1%}');b.metric('Mean estimated probability',f'{predicted:.1%}');c.metric('Brier score',f'{brier:.3f}')
+        st.caption(f'{len(binary)} resolved binary observations. Lower Brier score is better; small samples are inconclusive.')
+        bins=pd.DataFrame([{'Probability band':f"{min(9,int(b['probability']*10))*10}–{min(9,int(b['probability']*10))*10+10}%",'Predicted':b['probability'],'Observed':int(b['status']=='Win')} for b in binary])
+        st.dataframe(bins.groupby('Probability band').agg(Count=('Observed','size'),Predicted=('Predicted','mean'),Observed=('Observed','mean')))
+    if settled:
+        ordered=sorted(settled,key=lambda b:b.get('settled_at') or '')
+        balance=START; curve=[balance]
+        for entry in ordered:balance+=pnl(entry);curve.append(balance)
+        st.line_chart(pd.DataFrame({'Settled virtual equity':curve}))
+        st.metric('Simulated ROI',f"{100*sum(pnl(b) for b in settled)/sum(b['stake'] for b in settled):.2f}%")
+    for entry in journal:
+        with st.expander(f"{entry['selection']} | {entry['market']} | {entry['status']}"):
+            st.write(f"{entry['away']} @ {entry['home']} • ${entry['stake']:.2f} virtual • {entry['odds']:+g}")
+            result=st.selectbox('Manual result',['Pending','Win','Loss','Push','Void'],index=['Pending','Win','Loss','Push','Void'].index(entry['status']),key='result'+entry['id'])
+            if st.button('Save result',key='save'+entry['id']):mark(entry,result);st.rerun()
+with backup:
+    st.warning('Session storage is temporary. Export after every change; restore on your next visit. Keep your backup private.')
+    st.download_button('Save complete journal',json.dumps({'version':1,'journal':journal},indent=2),'edgefinder_journal.json','application/json')
+    upload=st.file_uploader('Restore saved journal',type=['json'])
+    if upload and st.button('Replace current journal with backup'):
+        try:
+            data=json.load(upload); records=data['journal']; assert data['version']==1 and isinstance(records,list)
+            required={'id','event','sport','date','start','away','home','market','selection','line','book','odds','probability','ev','stake','status','recorded_at','settled_at'}
+            ids=set()
+            for r in records:
+                assert required<=r.keys() and r['id'] not in ids;ids.add(r['id'])
+                assert r['sport'] in SPORTS and r['market'] in MARKETS.values() and r['status'] in ['Pending','Win','Loss','Push','Void']
+                assert all(math.isfinite(float(r[k])) for k in ['odds','stake','probability','line','ev'])
+                assert abs(r['odds'])>=100 and r['stake']>0 and 0<=r['probability']<=1
+                datetime.fromisoformat(r['start']);datetime.fromisoformat(r['date'])
+            st.session_state.journal=records;st.rerun()
+        except Exception:st.error('Invalid journal backup. Current history was not replaced.')
+    if journal:st.download_button('Export history CSV',pd.DataFrame(journal).to_csv(index=False),'edgefinder_history.csv','text/csv')
+st.caption('Simulation only. No deposits or withdrawals. Market probabilities are unvalidated. Final-score settlement assumes standard full-game rules; verify unusual results manually.')
