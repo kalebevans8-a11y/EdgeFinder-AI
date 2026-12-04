@@ -1,0 +1,2 @@
+# EdgeFinder-AI
+Sports betting
