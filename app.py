@@ -5,13 +5,13 @@ import math, time, json, uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-st.set_page_config(page_title='EdgeFinder V5', page_icon='🎯', layout='wide')
+st.set_page_config(page_title='EdgeFinder V6', page_icon='🎯', layout='wide')
 TZ=ZoneInfo('America/Los_Angeles')
 SPORTS={'NBA':4,'NFL':2,'College Football':1,'College Basketball':5,'NHL':6,'MLB':3,'WNBA':8}
 BOOKS={'19':'DraftKings','22':'BetMGM','23':'FanDuel'}
 MARKETS={1:'Moneyline',2:'Spread',3:'Total'}
 START=1000.0
-st.title('EdgeFinder AI V5')
+st.title('EdgeFinder AI V6')
 st.caption('Research simulator • No real money • Experimental market probabilities')
 
 class Limited(Exception): pass
@@ -136,19 +136,39 @@ with scan:
     quotes=[r for r in st.session_state.quotes if datetime.fromisoformat(r['start'])>datetime.now(TZ)]
     if quotes:
         st.caption('Scan timestamp: '+st.session_state.scan_time+' • Delayed data; not live quotes.')
-        st.subheader('Market probability comparisons')
-        table=pd.DataFrame(quotes)
-        table['Probability (%)']=(table.probability*100).round(2)
-        table['Estimated EV (%)']=table.ev.round(2)
-        st.dataframe(table[['sport','away','home','market','selection','line','book','odds','Probability (%)','Estimated EV (%)']],hide_index=True)
-        st.subheader('Record a hypothetical observation')
-        idx=st.selectbox('Selection',range(len(quotes)),format_func=lambda i:f"{quotes[i]['selection']} | {quotes[i]['market']} {quotes[i]['line']:g} | {quotes[i]['book']} | {quotes[i]['odds']:+g}")
-        q=quotes[idx]
-        stake=st.number_input('Virtual stake',min_value=1.0,max_value=max(1.0,float(cash)),value=min(100.0,max(1.0,float(cash))))
-        st.write(f"Hypothetical return if won: ${stake*dec(q['odds']):,.2f}; loss if unsuccessful: ${stake:,.2f}")
-        duplicate=any(all(b[k]==q[k] for k in ['event','market','selection','line','book']) for b in journal)
-        if st.button('Record simulation',disabled=duplicate or stake>cash):
-            journal.append(dict(q,id=uuid.uuid4().hex,stake=float(stake),status='Pending',recorded_at=datetime.now(timezone.utc).isoformat(),settled_at=None));st.rerun()
+        st.subheader('Top 5 simulated market comparisons')
+        st.caption('Ranked by experimental estimated EV, not verified winning predictions. Only positive estimates are shown.')
+        stake=st.number_input('Virtual stake per observation ($)',min_value=1.0,max_value=max(1.0,float(cash)),value=min(100.0,max(1.0,float(cash))))
+        unique={}
+        for q in quotes:
+            key=(q['event'],q['market'],q['selection'],q['line'])
+            if key not in unique or q['ev']>unique[key]['ev']:unique[key]=q
+        top=sorted((q for q in unique.values() if q['ev']>0),key=lambda q:q['ev'],reverse=True)[:5]
+        if not top:st.info('No positive estimates with sufficient matching reference data.')
+        for rank,q in enumerate(top,1):
+            name=q['selection']+(' ML' if q['market']=='Moneyline' else f" {q['line']:+g}" if q['market']=='Spread' else f" {q['line']:g}")
+            with st.container(border=True):
+                left,right=st.columns([3,2])
+                left.caption(f"#{rank} · {q['sport']} · {q['market']}")
+                left.subheader(name)
+                left.write(f"{q['away']} @ {q['home']}")
+                left.caption(datetime.fromisoformat(q['start']).astimezone(TZ).strftime('%b %d, %I:%M %p Pacific'))
+                right.metric('Estimated EV',f"{q['ev']:+.2f}%")
+                right.write(q['book'])
+                x,y,z=st.columns(3)
+                x.metric('American odds',f"{q['odds']:+g}")
+                y.metric('Virtual return if won',f"${stake*dec(q['odds']):,.2f}")
+                z.metric('Estimated win probability',f"{q['probability']:.1%}")
+                st.caption(f"Virtual profit if won: ${stake*(dec(q['odds'])-1):,.2f} · Loss if unsuccessful: ${stake:,.2f} · Two reference books")
+                keys=['event','market','selection','line','book']
+                duplicate=any(all(b[k]==q[k] for k in keys) for b in journal)
+                if st.button('Record paper observation',key='paper'+str(rank),disabled=duplicate or stake>cash):
+                    journal.append(dict(q,id=uuid.uuid4().hex,stake=float(stake),status='Pending',recorded_at=datetime.now(timezone.utc).isoformat(),settled_at=None));st.rerun()
+        with st.expander('All market comparisons'):
+            table=pd.DataFrame(quotes)
+            table['Probability (%)']=(table.probability*100).round(2)
+            table['Estimated EV (%)']=table.ev.round(2)
+            st.dataframe(table[['sport','away','home','market','selection','line','book','odds','Probability (%)','Estimated EV (%)']],hide_index=True)
     else:st.info('No comparable upcoming quotes yet. Run a scan.')
 with history:
     if st.button('Check final scores'):
