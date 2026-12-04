@@ -42,9 +42,11 @@ if st.button("Fetch Upcoming Games"):
     try:
         api_key = st.secrets["RUNDOWN_API_KEY"]
 
-        now = datetime.now().astimezone()
-        today = now.date().isoformat()
-        offset = -int(now.utcoffset().total_seconds() // 60)
+        from zoneinfo import ZoneInfo
+
+now = datetime.now(ZoneInfo("America/Los_Angeles"))
+today = now.date().isoformat()
+offset = -int(now.utcoffset().total_seconds() // 60)
 
         url = (
             f"https://therundown.io/api/v2/sports/"
@@ -58,9 +60,6 @@ if st.button("Fetch Upcoming Games"):
         params = {
             "offset": offset,
             "market_ids": "1,2,3",
-            "affiliate_ids": "19,22,23",
-            "main_line": "true",
-            "hide_closed": "true"
         }
 
         with st.spinner("Fetching games and sportsbook odds..."):
